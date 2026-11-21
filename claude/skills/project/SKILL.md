@@ -1,197 +1,147 @@
 ---
 name: project
-description: Track the state of the user's ongoing projects as markdown notes (one per project), answer "status on <project>", and, when this machine's profile names an issue tracker, diff and sync the notes against it. Use when the user asks for the status of a project by name, wants to record progress on one, asks what projects they have, or wants to sync a project with the tracker. Also use for a status report, sitrep or "what's on my plate" across everything: open todos, every project and the user's tracker issues. Also use whenever the user asks to write, add, capture or file a todo, to-do, follow-up or reminder for later, or when finished work leaves something the user should do later.
+description: Track the state of the user's ongoing projects as markdown notes (one per project), answer "status on <project>", and, when a project is linked to an issue tracker, diff and sync its note against it. Use when the user asks for the status of a project by name, wants to record progress on one, asks what projects they have, or wants to sync a project with the tracker. Also use for a status report, sitrep or "what's on my plate" across everything: open todos, every project and the user's tracker issues. Also use whenever the user asks to write, add, capture or file a todo, to-do, follow-up or reminder for later, or when finished work leaves something the user should do later.
 allowed-tools: [Bash, Read, Edit, Write]
 ---
 
-# project: local-first project state, optionally synced to a tracker
+# project: the user's own record of their projects, optionally synced to a tracker
 
-One note per project at `<notes_dir>/<slug>.md`. **The note is the source of truth**; the tracker, if there is one, is the published view. The script owns the frontmatter and the managed story table. Edit the prose sections (`Current state`, `Questions for me`, `Planned`, `Log`) with Edit.
+One note per project at `<notes_dir>/<slug>.md`, grouped the way the user thinks about the work. **The note is the source of truth.** It holds plans and progress that belong to the user and their agents, and a tracker (Linear, Jira), if the project has one, is the published view of part of it.
 
-## Profile
+`project` is the command-line tool (`~/.claude/skills/project/scripts/project`, also on PATH). `project --help` lists the commands and `project COMMAND --help` their flags.
 
-Each machine has its own profile at `~/.config/project-skill/profile.json` (or `$PROJECT_SKILL_PROFILE`). The profile is never kept in this repo. It sets:
-- `vault_dir`: the notes vault, which also holds `todo/` and `Todos.base` for `project todo` and `project report`
-- `notes_dir`: default `<vault_dir>/projects`
-- `issue_url` and `issue_field`: how `project todo` links a tracker key
-- `tracker`: `none`, `jira` or `linear`. This is the default for every note.
-- `github_org`: the owner for bare `repo#123` references
-- `done_statuses` and `in_flight_statuses`
-- `instructions`: a markdown file of machine-specific conventions
-- `kick`: a shell command for `project kick`
-- backend settings, such as `jira.client_dir` or `linear.api_key_file`
+Words used here:
+- **issue**: one item in the tracker. Older notes call these stories, and the table's heading is still `## Open stories`.
+- **linked**: the note's frontmatter ties it to a tracker (Linear: `linear_team`, optionally `linear_project`; Jira: `jira_epic`, `jira_project` and `owns`, a JQL query). The note's **scope** is every issue that link selects.
+- **local-only**: a note with no link. It is never synced, and its note is the whole record.
 
-With no profile file, the tracker is `none`, the vault is `~/Documents`, and notes live in `~/Documents/projects`. `project profile` prints the profile in effect. **If the profile has `instructions`, read that file before syncing.** The SessionStart hook also points to it.
+## Before you start
 
-Tracker backends are modules in `scripts/backends/`. `__init__.py` documents the interface: issues cross the boundary as flat dicts, so nothing above that layer reads a tracker's raw JSON. To add a tracker, write `backends/<name>.py` and set `"tracker": "<name>"`.
+- `project profile` prints this machine's settings. **If it names an `instructions` file, read it before any sync.** It holds this machine's conventions, such as who else reads the tracker.
+- A machine has a default tracker (`tracker` in the profile). A note overrides it with `tracker: linear|jira|none` in its frontmatter.
 
-**A note can override the default** with `tracker: <name>` in its frontmatter. That lets one machine hold Linear projects, Jira projects and local-only ones together. `init --tracker <name>` writes that line. `tracker: none` keeps a note local whatever the default is.
+## Who edits what
 
-A note is **linked** to its tracker by its frontmatter:
-- Jira: `jira_epic`, `jira_project` and `owns` (JQL for the project's issues).
-- Linear: `linear_team` (the team key), and optionally `linear_project` (a project name). The note owns every issue in the team, or only that project's issues when one is named.
+| Part of the note | How to change it |
+|---|---|
+| `next:`, a `## Log` line, an issue's `status` cell | `project update NAME [--next TEXT] [--log TEXT] [--set KEY=STATUS]` |
+| `## Current state` | Edit by hand. Say what is true now, with links; no history. |
+| `## Planned` | Edit by hand. A `- [ ] summary` line is new work that sync will create as an issue. Notes to self that should not become issues go in `## Current state`, not here. |
+| `## Comments to post` | Edit by hand. One line per comment: `- KEY: text`. |
+| `## Questions for me` | Sync adds others' comments here. Raise them at "status". Delete a line only when the user says it's dealt with. |
+| Other frontmatter (`aliases`, `repos`, `status`, `stale_days`) | Edit by hand, as `key: value` or `key: [a, b]`. |
+| The `synced` cell, `last_synced`, `last_audited`, table rows | Never by hand. |
 
-A note with no link is **local-only**, even on a machine with a tracker. `sync` skips it, and the SessionStart index marks it "local only".
+`update` commits the note, and pushes when the notes repo has an upstream; so do `todo`, `init`, `resolve`, `audit --stamp` and a sync that changes the note. After hand edits, the next of those commits them along with its own change. Never commit the user's other files in that repo.
 
-The Linear backend reads a personal API key from `$LINEAR_API_KEY`, then the profile's `linear.api_key_cmd`, then `linear.api_key_file` (default `~/.config/project-skill/linear-api-key`). Local-only commands need no key. Linear has no workflow transitions, so a status cell can be set to any status of the issue's team.
-
-## Status report ("what's on my plate")
-
-`project report` is read-only and prints three sections:
-- **Open todos** from `<vault_dir>/todo` (written by `project todo`), grouped by area, with due dates flagged. Open means `done: false` in the frontmatter, wherever the file sits.
-- **Projects**: each note's `next:`, plus a flag when its sync or code audit is stale.
-- **Tracker issues assigned to the user that no note claims**, for each tracker in use.
-
-Turn it into a short report:
-- Lead with deadlines: anything overdue or due within a week.
-- Read the body of each open todo for timing pressure that isn't in `due` ("blocked until", a trial or billing date). Most todos have no `due`.
-- When a todo, a project note and an issue cover the same work, say it once.
-- If the tracker line says "not reachable" and this session has a connector for it, fetch the user's open issues with the connector and leave out the keys already in the project tables. With no connector, say so in one line.
-- Never mark a todo done and never write to the tracker from a report. Don't run `sync` here; suggest it for a stale project.
-
-`--offline` skips the tracker and the vault pull. Without it, the vault is pulled first when it has an upstream and no uncommitted edits.
-
-## Todos
-
-A todo is something for the user to do later, tied to a project or not. Each is a note in `<vault_dir>/todo/`, and Obsidian's `Todos.base` shows them as views. The script owns the format: never hand-write a todo file or edit its frontmatter.
-
-```bash
-project todo "Re-scope ABC-123 after the API change" \
-  [--area AREA] [--issue ABC-123] [--due 2026-09-30] [--body-file FILE | --body -]
-```
-
-- **Title**: short and imperative. It becomes `title:`, the H1 and the file name (lowercase ASCII, hyphens, at most 60 characters; `--slug` overrides).
-- **`--area`**: a closed vocabulary, one per view in `Todos.base`. `project todo --list-areas` prints it. Pick the closest one or leave it out. If the script warns that an area is new, tell the user it shows only in the Active view until they add a view.
-- **`--issue`**: a tracker key or a URL. A bare key (or a Jira browse URL) becomes the profile's `issue_url`; any other URL is kept. Include it whenever the work maps to an issue.
-- **`--due`**: only when the user gives or clearly implies a date. Convert relative dates to absolute ones.
-- **Body**: markdown through `--body -` (stdin) or `--body-file`. Say why it matters, link the source (`[[note]]` for vault notes, URLs for issues and PRs), and add `- [ ]` steps when there is more than one. Don't start with an H1.
-- The new file is committed on its own, and pushed when the vault has an upstream. `--no-commit` skips that. `--dry-run` prints the note and writes nothing.
-- The script never overwrites a todo, including one in `todo/completed/`. If it refuses, pass a more specific `--slug`; don't delete the existing file.
-
-Rules:
-- **Never mark a todo done** or set `done: true`. That is the user's click in Obsidian.
-- Don't restructure existing todos. Appending to an open todo's body is fine when asked; leave its frontmatter alone.
-- Finish with the path (`todo/<slug>.md`) in one line. When a todo comes out of a longer task, also say what it captures.
-
-## Commands
-
-```bash
-P=~/.claude/skills/project/scripts/project   # also symlinkable as `project` on PATH
-$P profile
-$P list
-$P todo 'Title' [--area A] [--issue KEY] [--due DATE]   # write a todo note (see Todos)
-$P report [--offline]             # everything on the user's plate: todos, projects, unclaimed tracker issues
-$P status 'my proj'                # NAME matches title, slug, alias or epic key
-$P audit 'my proj' [--since YYYY-MM-DD]   # read-only: note vs PRs/releases in `repos:`
-$P audit 'my proj' --stamp         # record last_audited once the note is updated
-$P init 'Name' --alias foo         # a local-only note (any tracker)
-$P init 'Name' --epic KEY-1 --owns 'parent = KEY-1' --alias foo   # tracker jira: seeds the table
-$P init 'Name' --team ENG [--project 'Project name'] --alias foo  # tracker linear: seeds the table
-$P init 'Name' --tracker linear --team ENG   # use a tracker other than the profile's default for this note
-$P accept 'my proj' KEY-1          # take a line under ## Proposed status changes: sets the status cell, drops the line
-$P reject 'my proj' KEY-1          # drop a proposal
-# linked notes only:
-$P sync ['my proj']                # DRY RUN: outbound, creates, comments, inbound, conflicts
-$P sync 'my proj' --apply [--only K1,K2] [--no-commit]   # WRITES to the tracker
-$P sync 'my proj' --pull [--no-commit]   # inbound only: updates the note, never writes the tracker
-$P resolve 'my proj' KEY-1 --keep tracker|local          # settle a sync conflict (local = queue a transition)
-$P kick                            # the profile's kick command
-# connector mode (no API credential; see below):
-$P snapshot 'my proj'               # what to fetch with the tracker's connector
-$P sync 'my proj' --snapshot FILE [--pull | --apply --results FILE]
-$P audit 'my proj' --local          # audit from the note's table, without asking the tracker
-```
+A local-only note's table has no tracker behind it: add or edit its rows by hand if the user wants one. `project update NAME --drop KEY` removes a row from any table (a closed issue, or one that left the project's scope).
 
 ## Verbs
 
-- **"status on X"**: run `status X`. For a linked note, also run `sync X` for the live delta. Lead with `next`, blockers, and anything inbound (new stories, comments from others). With a tracker, warn when `last_synced` is older than `stale_days`.
-- **"update X: ..."**: Edit the note: append a dated line to `## Log`, revise `## Current state` (declarative, point-in-time, no history), and set `next:`. To change a story's status, edit its `status` cell in the table and leave `synced` alone. `sync` turns the difference into an outbound transition.
-- **"projects"**: `list`.
-- **"audit X"**: run `audit X` and read the report. It draws on the project's `repos:` (frontmatter) and lists:
-  - open PRs
-  - PRs merged since `last_audited`
-  - the latest releases and component tags
-  - open stories whose PRs are all merged (candidates for Done)
-  - in-flight stories with no PR
-  - PR references in the note that contradict the PR's real state
+**"status on X"**: run `project status X`. It prints the note, how it is linked, and a STALE line when the last sync or code audit is older than the note's `stale_days` (default 7). Lead with `next:`, blockers and open questions. For a linked note, also run the dry run `project sync X` and report anything inbound. If sync fails because the tracker can't be reached (no API key, no client), answer from the note and say that the tracker wasn't checked; when this session has a connector for the tracker, offer to check through it (connector mode). A STALE line is worth one sentence: suggest a sync or an audit.
 
-  Then fix the note: update `## Current state` and set story statuses in the table. A merged PR is evidence, not proof, so ask about acceptance criteria and human steps. With a tracker, run `sync` for the plan and wait for approval. Finish with `audit X --stamp`. A PR is tied to a story only when the story's key appears in the PR's title, branch, or first line of the body; a passing mention elsewhere doesn't count. `audit` never writes to the tracker and never edits the note except with `--stamp`.
-- **"sync X"** (linked notes only): run the dry run and show it. Run `--apply` only after the user approves that plan, because it writes to the tracker. `--only K1,K2` pushes just those keys' transitions and comments: no creates, no inbound, and `last_synced` is unchanged.
+**"update X: ..."**: revise `## Current state` by hand, then run `project update X --next "..." --log "..."`. To move an issue, add `--set KEY=Status`, using the tracker's own status name. The dry run shows a BLOCKED line if the tracker has no such status. If the user didn't say what's next, ask or leave `next:` alone. A merged PR alone doesn't justify `--set KEY=Done`; ask. For a linked note, finish with the dry run `project sync X`: pull inbound changes with `--pull`, and show anything outbound as a plan.
 
-## Sync model (linked notes only)
+**"what projects do I have?"**: `project list`.
 
-For each tracked key, `synced` holds the tracker's status as of the last sync:
-- Only the local status changed → outbound transition.
-- Only the tracker's status changed → inbound (pulled into the note).
-- Both changed and they differ → conflict; ask the user.
+**"what's on my plate?" / status report**: run `project report`. It writes nothing to notes or the tracker (it may pull the vault's git repo first). It prints open todos by area with due dates flagged (paths are relative to `vault_dir`), each active project's `next:` and staleness, and open issues assigned to the user that no project claims. Then:
+- Lead with anything overdue or due within a week.
+- Read the body of each open todo for timing pressure that isn't in `due` ("blocked until", a billing date).
+- When a todo, a project and an issue cover the same work, say it once.
+- If a tracker line says "not reachable" and this session has a connector for that tracker, fetch the user's open issues with it and leave out the keys in the projects' tables. With no connector, say in one line that the tracker wasn't checked.
+- Don't run `sync` here. Suggest it for a stale project.
 
-Transitions are chosen by **target status**, because a workflow's transition names can differ from its status names.
+**"add a todo ..."**: see Todos below.
 
-Inbound picks up:
-- stories new under `owns`
-- tracker-side status or assignee changes
-- comments from anyone but the user since `last_synced`, on every owned issue including closed ones (only issues updated since the last sync are fetched)
+**"audit X"**: run `project audit X` (add `--local` when the tracker has no credential). It reads the repos in the note's `repos:` and prints open PRs, PRs merged since the last audit, the latest release, open issues whose PRs have all merged, in-flight issues with no PR, and PR references in the note that contradict the PR's real state. A PR counts toward an issue only when the issue's key is in the PR's title, branch or first body line. Then bring the note up to date as for "update". A merged PR is evidence, not proof: ask the user about acceptance criteria and human steps before setting anything to Done. Finish with `project audit X --stamp`.
 
-Put others' questions under `## Questions for me`. `sync` with no name also lists open stories assigned to the user that no project claims.
+**"sync X"**: run the dry run `project sync X` and show the plan. Then:
+- Inbound only: `project sync X --pull`. It changes only the note, so it needs no approval.
+- Anything outbound: wait for the user's yes, then `project sync X --apply`.
+- A plan with both: pull the inbound part now, and apply the rest after the yes.
+- `--apply --only K1,K2` makes just those keys' transitions and comments: no creates, no inbound, and `last_synced` stays put, so a full `--apply` or `--pull` still follows.
 
-Outbound also covers two prose sections:
-- Unkeyed `- [ ] summary` lines under `## Planned` become story creates under the project's epic (Jira) or in its team and project (Linear). The user is assignee and reporter. The new row takes the status the tracker gave the issue. A summary identical to an existing child is blocked as a duplicate.
-- `- KEY: text` lines under `## Comments to post` become comments.
+## How sync works (linked notes)
 
-`--apply` runs in this order:
-1. transitions
-2. comments
-3. creates
-4. inbound
+Each table row has a `status` cell (what the note says) and a `synced` cell (the tracker's status at the last sync). For each issue:
 
-Every tracker write is saved to the note before the next one, so a crash never loses a created key. It stops at the first failure and does not advance `last_synced`. Transitions are verified by re-reading the issue status.
+| Changed since the last sync | Plan |
+|---|---|
+| Only the note's `status` | outbound: move the issue in the tracker |
+| Only the tracker | inbound: the note takes the tracker's status |
+| Both, to different statuses | CONFLICT: left alone until resolved |
 
-After the writes, apply records the inbound items in the note (status pulls, adopted stories, others' comments), advances `last_synced`, and commits only that note if the notes dir is in a git repo (rebase and retry on a rejected push). Conflicting keys are left untouched. `--apply` and `--pull` take an exclusive lock (`<notes_dir>/.sync.lock`), so two sessions can't sync at once, and each re-plans under the lock. Exit code 75 means the lock is busy: retry shortly.
+The dry run prints these sections:
+- **outbound transitions**, **planned creates** (from `## Planned`; the new issue is assigned to the user) and **comments to post**: these write to the tracker and need the user's yes.
+- **inbound**: status changes, issues new in the note's scope, comments from other people since the last sync, assignee changes, and issues that left the scope (drop their rows with `update --drop` once the user agrees).
+- **BLOCKED**: something in the note that can't be carried out, with the reason: a status the tracker doesn't have, a planned line that duplicates an existing summary or starts with an issue key, a comment for an issue outside the scope, or (connector mode) a changed issue missing from the snapshot. Fix the note, or ask the user when the fix isn't obvious; sync skips the item until then. To see valid status names, look at the other rows or the tracker. To cancel a change, set the status cell back to the `synced` value.
+- **CONFLICTS**: ask the user which side wins, then run `project resolve X KEY --keep tracker` (the note takes the tracker's status) or `--keep note` (the note's status is planned as an outbound move on the next dry run, which again needs a yes). The rest of the plan can be applied meanwhile.
 
-## Connector mode (no API credential)
+`--apply` makes the writes in order (transitions, comments, creates), saves each to the note before the next, and stops at the first failure with a `STOPPED` message, without advancing `last_synced`. Fix the cause, run the dry run again, and apply what remains. It then records the inbound items, advances `last_synced` and commits the note. Only one sync can write at a time; exit code 75 means another is running, so retry shortly.
 
-Use this when `sync` fails for want of a credential (for Linear: no API key) and this session has a connector for the tracker, such as the Linear MCP tools. The script can't call a connector, so you carry the data. Reads come from a snapshot file you write; writes are made by you and recorded in a results file. The formats are in `scripts/backends/snapshot.py`.
+`project sync` with no name plans every linked note and lists open issues assigned to the user that no note claims. `--pull` also works with no name.
 
-1. **Ask what to fetch.** Run `snapshot X`. It prints the scope (for Linear, the team and project), `updated_after`, and the two file paths.
-2. **Fetch with the connector.**
-   - your own name in the tracker
-   - the team's status names
-   - every issue in scope updated after `updated_after`, all pages, with key, title, status, assignee, creator and updatedAt
-   - for each of those issues, its comments. Keep only comments created after `updated_after`.
-3. **Write the snapshot file** at the path from step 1. Copy values exactly as the connector returned them. Never fill in an issue or a status from memory. An issue that wasn't returned is left out; the script treats it as unchanged.
-4. **Dry run:** `sync X --snapshot FILE`. Show the plan. If it lists tracker writes, it prints them as JSON.
-5. **Inbound only:** `sync X --pull --snapshot FILE`. This needs no approval and no results file.
-6. **Outbound, after the user's yes:** make each listed write with the connector, in the listed order. Stop at the first failure.
-   - `transition`: set the issue's status, then read the status back from the connector's reply.
-   - `comment`: post the comment.
-   - `create`: create the issue in the listed team and project, assigned to the user. Record the new key and status.
+If a sync refuses a note ("can't read this table row", "conflict markers", "exactly one managed table"), fix that in the note first. The tool won't rewrite a table it can't fully read.
 
-   Write one outcome per write to the results file, including a failed one (`"ok": false, "error": "..."`). Then run `sync X --apply --snapshot FILE --results RESULTS`.
+## Connector mode (the tracker has no credential here)
 
-Rules for this mode:
-- One project at a time. `sync` with no name isn't available.
-- Take a fresh snapshot for every sync. `last_synced` advances to the snapshot file's modified time, so an old file hides nothing but also shows nothing new.
-- Record only what the connector confirmed. If a write's reply is unclear, read the issue back before recording `"ok": true`.
-- A snapshot holds only recent changes, so an issue that was deleted or moved out of the team is not noticed in this mode.
-- To seed a new note, fetch every open issue in scope and run `init 'Name' --team KEY --snapshot FILE`.
+Use this when `sync` fails for want of a credential (Linear: no API key) and this session has a connector for the tracker, such as Linear MCP tools. The tool can't call a connector, so you carry the data: you fetch into a snapshot file, and you make the approved writes and record them in a results file.
+
+1. `project snapshot X` prints what to fetch, an example of the snapshot file, and the two file paths.
+2. Fetch exactly that with the connector, including every key under `also_fetch`, and write the snapshot file. Copy values as the connector returned them; never fill one in from memory. Note the time before you start fetching and record it as `fetched_at`.
+3. `project sync X --snapshot FILE` prints the plan. If it wants tracker writes, it prints them as a JSON list.
+4. Inbound only: `project sync X --pull --snapshot FILE`. No approval or results file is needed.
+5. Outbound, after the user's yes: make each listed write with the connector, in order, stopping at the first failure. Fill in each entry's `ok` (and `status` for a transition, `key` and `status` for a create) from the connector's reply, and `"error"` for a failure. Save the list as the results file, then run `project sync X --apply --snapshot FILE --results RESULTS`.
+
+Steps 3 to 5 share one snapshot. Take a new one for the next sync.
+
+- Record only what the connector confirmed. If a reply is unclear, read the issue back first. After a failed write, record it with `"ok": false`, leave the later entries untouched, and still run `--apply --results`: it records the writes that succeeded and stops at the failure.
+- The results file is deleted after every apply. Never reuse one.
+- Include each issue's `statusType` when the connector gives it, so closed issues are recognized whatever their status is called.
+- One project at a time; `sync` with no name needs a credential.
+- `project resolve` takes `--snapshot FILE` too, with the conflicted issue in the file.
+- A snapshot holds only recent changes, so an issue deleted or moved out of scope goes unnoticed in this mode.
+- To create a linked note: fetch every open issue in scope into a snapshot file (any path; the format is at the top of `scripts/backends/snapshot.py`), then `project init 'Name' --team KEY --snapshot FILE`.
+
+## Todos
+
+A todo is something for the user to do later, tied to a project or not. Each is a note in `<vault_dir>/todo/`. The tool owns the format: never hand-write a todo file or edit its frontmatter.
+
+```bash
+project todo "Renew the domain" [--area AREA] [--due 2026-11-30] [--issue ABC-123] [--body-file FILE | --body -]
+```
+
+- **Title**: short and imperative. It becomes `title:`, the heading and the file name.
+- **`--area`**: `project todo --list-areas` prints the fixed list. Pick the closest or leave it out. An empty list means this vault has no fixed areas and any short word is fine. If the tool warns that an area is new, tell the user it won't have its own view until they add one.
+- **`--due`**: `YYYY-MM-DD`, only when the user gives or clearly implies a date.
+- **`--issue`**: a tracker key or a URL, whenever the work maps to an issue. A bare key needs `issue_url` in the profile; without it, pass the URL.
+- **Body** (optional): markdown from stdin (`--body -`) or a file. Say why it matters, link the source, and add `- [ ]` steps when there is more than one.
+- The file is committed on its own. `--dry-run` prints it and writes nothing.
+- The tool never overwrites a todo. If it refuses, pass a more specific `--slug`.
+
+Never mark a todo done or set `done: true`; that is the user's click. Appending to an open todo's body is fine when asked. Finish by telling the user the path in one line.
+
+## Creating a note
+
+```bash
+project init 'Name' --alias longer-name --repo owner/repo            # local-only
+project init 'Name' --team ENG [--project 'Project name']            # Linear: the table starts with the open issues
+project init 'Name' --epic KEY-1 --owns 'parent = KEY-1'             # Jira
+project init 'Name' --tracker linear --team ENG                      # a tracker other than this machine's default
+```
+
+Names and aliases shorter than four characters aren't matched in prompts, so give a short-named project a longer alias. Then fill in `## Current state` and set `next:`.
 
 ## Hooks
 
-Both hooks live in `hooks/` and are registered in `settings.json`.
+- **SessionStart and each prompt** (`hooks/project_context.py`): the session gets an index of projects with their open issue keys, and the upkeep rule. A prompt or git branch that names a project or one of its issue keys adds a pointer to the note.
+- **Stop** (`hooks/project_stop.py`): if the session ran `gh pr create`, `merge` or `ready` for a linked project and no sync since, it asks once for the upkeep. Do it, or say in one line why the work isn't project work.
 
-- **`project_context.py`** runs at SessionStart and on each prompt.
-  - At SessionStart it injects the project index, the upkeep rule, and the profile's `instructions` pointer, and it flags a git branch named for a tracked story.
-  - On each prompt it adds one line when the prompt names a tracked story key or a project's title or alias.
-  - The upkeep rule: at checkpoints, keep the note current. With a tracker, also run the dry run before finishing, `--pull` inbound changes without asking, and show anything that writes to the tracker and wait for a yes before `--apply`.
-- **`project_stop.py`** blocks a turn's stop, once per checkpoint, when all of these hold:
-  - The session ran `gh pr create|merge|ready` as a command (not as text inside a heredoc). Commits and pushes don't count.
-  - The work belongs to a tracked project. Story keys in those commands or in the branch name decide this, and the prompts are the fallback.
-  - No `sync` has run since.
-
-  Either do the upkeep or say in one line why the work isn't project work. The hook does nothing when the project is local-only or when `PROJECT_UPKEEP_HEADLESS` is set.
+The upkeep rule: at checkpoints (a PR opened or merged, an issue finished or blocked, a decision made, new work found), update the note as for "update X". For a linked note, run the dry run before finishing, pull inbound changes, and show anything outbound as a plan. Tell the user in one line when you update a note.
 
 ## Rules
 
-- Never run `--apply` (or any tracker write) without showing the dry-run plan first and getting the user's go-ahead. Tracker edits are visible to other people.
-- If the notes dir is in a git repo, commit only the touched note files.
-- Python here uses keyword arguments.
+- Never write to the tracker (`--apply`, or a connector write) without showing the dry-run plan first and getting the user's yes. Other people see tracker edits.
+- Never set an issue to Done on the strength of a merged PR alone.
+- `## Proposed status changes` is written by an unattended job on some machines. Each line is a suggestion: `project accept X KEY` applies it to the status cell and `project reject X KEY` drops it. Ask the user first.
+- `project kick` runs the profile's `kick` command, if any. Run it only when the user or the instructions file says to.

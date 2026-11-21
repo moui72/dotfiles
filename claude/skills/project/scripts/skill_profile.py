@@ -13,7 +13,8 @@ Keys (all optional):
                       (`project todo` turns `--issue KEY` into this link)
   issue_field         frontmatter field `project todo` stores the issue link in (default "issue")
   github_org          default owner for bare `repo#123` references in notes
-  done_statuses       statuses that count as closed (also hides stories from the hooks)
+  done_statuses       status names that count as closed, compared without regard to case. Used when a
+                      tracker doesn't say for itself, and for the note's own table
   in_flight_statuses  statuses that mean "being worked on" (audit flags these when no PR exists)
   instructions        path to a markdown file of machine-specific conventions; the SessionStart
                       hook tells the agent to read it
@@ -35,7 +36,7 @@ DEFAULTS = {
     "issue_field": "issue",
     "tracker": "none",
     "github_org": "",
-    "done_statuses": ["Done"],
+    "done_statuses": ["Done", "Canceled", "Cancelled", "Duplicate", "Closed", "Resolved", "Won't Do"],
     "in_flight_statuses": ["In Progress", "In Review"],
     "instructions": "",
     "kick": "",

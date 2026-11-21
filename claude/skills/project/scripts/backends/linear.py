@@ -25,7 +25,7 @@ LINK_KEY = "linear_team"
 API = "https://api.linear.app/graphql"
 DEFAULT_KEY_FILE = "~/.config/project-skill/linear-api-key"
 CLOSED_TYPES = ["completed", "canceled", "duplicate"]
-ISSUE = "id identifier title url updatedAt state { name } assignee { name } creator { name }"
+ISSUE = "id identifier title url updatedAt state { name type } assignee { name } creator { name }"
 
 
 def _ts(s):
@@ -87,7 +87,8 @@ class Backend:
         return {"key": key, "summary": raw["title"], "status": raw["state"]["name"],
                 "assignee": raw["assignee"]["name"] if raw.get("assignee") else "Unassigned",
                 "reporter": raw["creator"]["name"] if raw.get("creator") else "?",
-                "updated": _ts(raw["updatedAt"])}
+                "updated": _ts(raw["updatedAt"]),
+                "closed": raw["state"]["type"] in CLOSED_TYPES if raw["state"].get("type") else None}
 
     def _issues(self, flt):
         issues, after = [], None
@@ -98,7 +99,7 @@ class Backend:
                 variables={"f": flt, "after": after})["issues"]
             issues += [self._flat(raw=n) for n in page["nodes"]]
             if not page["pageInfo"]["hasNextPage"]:
-                return sorted(issues, key=lambda i: int(i["key"].split("-")[1]))
+                return sorted(issues, key=lambda i: (i["key"].split("-")[0], int(i["key"].split("-")[1])))
             after = page["pageInfo"]["endCursor"]
 
     def _owns(self, meta):

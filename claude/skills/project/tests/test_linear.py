@@ -4,6 +4,7 @@ Run: python3 -m pytest claude/skills/project/tests
 """
 import importlib
 import json
+import re
 import sys
 from argparse import Namespace
 from pathlib import Path
@@ -31,7 +32,7 @@ class FakeLinear:
 
     def add(self, key, title, state, project=None, assignee="Me Myself", updated="2026-01-02T00:00:00.000Z"):
         self.issues[key] = {"id": f"uuid-{key}", "identifier": key, "title": title, "url": f"https://linear.app/x/issue/{key}",
-                            "updatedAt": updated, "state": {"name": state}, "assignee": {"name": assignee} if assignee else None,
+                            "updatedAt": updated, "state": {"name": state, "type": self.types[state]}, "assignee": {"name": assignee} if assignee else None,
                             "creator": {"name": "Pat Reporter"}, "_project": project,
                             "_assignee_id": "me-id" if assignee == "Me Myself" else "other"}
 
@@ -54,7 +55,8 @@ class FakeLinear:
             return {"viewer": {"id": "me-id", "name": "Me Myself"}}
         if "issueUpdate" in query:
             issue = next(i for i in self.issues.values() if i["id"] == v["id"])
-            issue["state"] = {"name": next(n for n, sid in self.states.items() if sid == v["s"])}
+            name = next(n for n, sid in self.states.items() if sid == v["s"])
+            issue["state"] = {"name": name, "type": self.types[name]}
             return {"issueUpdate": {"success": True, "issue": issue}}
         if "issueCreate" in query:
             key = f"ENG-{len(self.issues) + 10}"
@@ -243,7 +245,7 @@ def test_local_only_notes_are_left_out_of_sync(cli, fake, capsys):
     cli("sync")
     out = capsys.readouterr().out
     assert "== Engine" in out and "Side Thing" not in out
-    assert "unclaimed (assigned to you, in no project): 1" in out and "OPS-1" in out
+    assert "== Linear: 1 assigned to you, in no project" in out and "OPS-1" in out
     with pytest.raises(SystemExit, match="local-only"):
         cli("sync", "side thing")
     capsys.readouterr()
@@ -315,17 +317,34 @@ def write_json(path, data):
     return str(path)
 
 
-def test_connector_mode_round_trip(cli, fake, capsys, tmp_path, monkeypatch):
+ENG1 = {"id": "ENG-1", "title": "First", "status": "Todo", "assignee": "Me Myself", "createdBy": "Pat Reporter",
+        "updatedAt": "2026-01-02T00:00:00.000Z", "url": "https://linear.app/x/issue/ENG-1"}
+
+
+def edited_engine(cli, extra=lambda t: t):
+    """A linked note, last synced 2026-02-01, with ENG-1 moved to Done in the note only."""
     cli("init", "Engine", "--team", "ENG")           # seeded through the fake API
     note = cli.notes / "engine.md"
     text = note.read_text().replace("| ENG-1 | Todo | Todo |", "| ENG-1 | Done | Todo |")
-    note.write_text(text.replace("## Planned\n", "## Planned\n- [ ] Brand new\n")
-                    .replace("## Comments to post\n", "## Comments to post\n- ENG-1: shipped it\n")
-                    .replace("last_synced: ", "last_synced: 2026-02-01T00:00:00+00:00\nx_was: "))
+    note.write_text(extra(re.sub(r"last_synced: .*", "last_synced: 2026-02-01T00:00:00+00:00", text)))
+    return note
+
+
+def test_connector_mode_round_trip(cli, fake, capsys, tmp_path, monkeypatch):
+    note = edited_engine(cli, lambda t: t.replace("## Planned\n", "## Planned\n- [ ] Brand new\n")
+                         .replace("## Comments to post\n", "## Comments to post\n- ENG-1: shipped it\n"))
     monkeypatch.setattr(type(fake), "__call__", lambda *a, **k: pytest.fail("connector mode must not call the API"))
 
-    # Shaped the way the Linear connector returns issues; ENG-1 is absent because it hasn't changed.
-    snap = write_json(tmp_path / "snap.json", {"me": "Me Myself", "statuses": ["Todo", "In Progress", "Done"], "issues": [
+    capsys.readouterr()
+    cli("snapshot", "engine")
+    req = json.loads(capsys.readouterr().out)
+    assert req["scope"] == {"linear_team": "ENG"} and req["tracker"] == "linear" and req["updated_after"].startswith("2026-02-01")
+    assert req["also_fetch"] == ["ENG-1"]  # the note has a change waiting for it, so its live status is needed
+
+    # Shaped the way the Linear connector returns issues. ENG-1 is there because the note asked for it.
+    snap = write_json(tmp_path / "snap.json", {"fetched_at": "2026-03-03T00:00:00+00:00", "me": "Me Myself",
+                                               "statuses": ["Todo", "In Progress", "Done"], "issues": [
+        ENG1,
         {"id": "ENG-2", "title": "Second", "status": "Done", "assignee": "Me Myself", "createdBy": "Pat Reporter",
          "updatedAt": "2026-03-01T00:00:00.000Z", "url": "https://linear.app/x/issue/ENG-2",
          "comments": [{"createdAt": "2026-03-01T00:00:00.000Z", "author": {"name": "Pat Reporter"}, "body": "is this live?"},
@@ -333,61 +352,94 @@ def test_connector_mode_round_trip(cli, fake, capsys, tmp_path, monkeypatch):
         {"id": "ENG-7", "title": "Filed by Pat", "status": "Todo", "assignee": None, "createdBy": "Pat Reporter",
          "updatedAt": "2026-03-02T00:00:00.000Z"}]})
 
-    capsys.readouterr()
     cli("sync", "engine", "--snapshot", snap)
     out = capsys.readouterr().out
-    assert "ENG-1: Todo -> Done via 'set status Done'" in out and "no longer matched" not in out
-    assert "ENG-2: Linear moved In Progress -> Done" in out and "ENG-7: new under" in out
+    assert "ENG-1: Todo -> Done via 'set status Done'" in out and "no longer in this project" not in out
+    assert "ENG-2: Linear moved In Progress -> Done" in out and "ENG-7: new in Linear" in out
     assert "comment from Pat Reporter" in out and "yes" not in out.split("connector mode")[0].split("inbound")[1]
     writes = json.loads(out[out.index("[\n"):])
-    assert writes == [{"op": "transition", "key": "ENG-1", "to": "Done"},
-                      {"op": "comment", "key": "ENG-1", "text": "shipped it"},
-                      {"op": "create", "summary": "Brand new", "assignee": "me", "where": {"linear_team": "ENG"}}]
+    assert [(w["op"], w.get("key"), w["ok"]) for w in writes] == [("transition", "ENG-1", None), ("comment", "ENG-1", None), ("create", None, None)]
+    assert writes[2]["summary"] == "Brand new" and writes[2]["where"] == {"linear_team": "ENG"}
 
     before = note.read_text()
-    with pytest.raises(RuntimeError, match="no outcome recorded"):   # apply with no results writes nothing
+    with pytest.raises(SystemExit, match="no outcome recorded"):   # apply with no results writes nothing
         cli("sync", "engine", "--apply", "--no-commit", "--snapshot", snap)
     assert note.read_text() == before
 
-    results = write_json(tmp_path / "results.json", [
-        {"op": "transition", "key": "ENG-1", "ok": True, "status": "Done"},
-        {"op": "comment", "key": "ENG-1", "ok": True},
-        {"op": "create", "summary": "Brand new", "ok": True, "key": "ENG-9", "status": "Backlog"}])
+    writes[0].update(ok=True, status="Done"); writes[1].update(ok=True); writes[2].update(ok=True, key="ENG-9", status="Backlog")
+    results = write_json(tmp_path / "results.json", writes)
     cli("sync", "engine", "--apply", "--no-commit", "--snapshot", snap, "--results", results)
     after = note.read_text()
     assert "| ENG-1 | Done | Done |" in after and "| ENG-2 | Done | Done |" in after
     assert "| ENG-9 | Backlog | Backlog | Brand new |" in after and "| ENG-7 | Todo | Todo | Filed by Pat |" in after
     assert "Pat Reporter on [ENG-2](https://linear.app/x/issue/ENG-2): is this live?" in after
     assert "- ENG-1: shipped it" not in after and "- [ ] Brand new" not in after
-    stamped = [l for l in after.splitlines() if l.startswith("last_synced: ")][0]
-    assert "2026-02-01" not in stamped and stamped <= "last_synced: " + sys.modules["project"].now_iso()
+    assert "last_synced: 2026-03-0" in after                 # the snapshot's fetched_at, not now
+    assert not Path(results).exists()                         # used up: it can't vouch for a later sync
+
+    # The same snapshot again still says ENG-1 is Todo. That is old news, not a move back.
+    capsys.readouterr()
+    cli("sync", "engine", "--pull", "--no-commit", "--snapshot", snap)
+    assert "ENG-1" not in capsys.readouterr().out and "| ENG-1 | Done | Done |" in note.read_text()
 
 
 def test_a_failed_connector_write_stops_the_apply(cli, fake, tmp_path):
-    cli("init", "Engine", "--team", "ENG")
-    note = cli.notes / "engine.md"
-    note.write_text(note.read_text().replace("| ENG-1 | Todo | Todo |", "| ENG-1 | Done | Todo |"))
-    synced = [l for l in note.read_text().splitlines() if l.startswith("last_synced")]
-    snap = write_json(tmp_path / "snap.json", {"me": "Me Myself", "statuses": ["Todo", "Done"], "issues": []})
-    results = write_json(tmp_path / "r.json", [{"op": "transition", "key": "ENG-1", "ok": False, "error": "forbidden"}])
-    with pytest.raises(RuntimeError, match="forbidden"):
+    note = edited_engine(cli)
+    snap = write_json(tmp_path / "snap.json", {"me": "Me Myself", "statuses": ["Todo", "Done"], "issues": [ENG1]})
+    for outcome, why in (({"ok": False, "error": "forbidden"}, "forbidden"), ({"ok": True}, "expected 'Done'")):
+        results = write_json(tmp_path / f"r-{len(why)}.json", [{"op": "transition", "key": "ENG-1", **outcome}])
+        with pytest.raises(SystemExit, match=why):
+            cli("sync", "engine", "--apply", "--no-commit", "--snapshot", snap, "--results", results)
+        after = note.read_text()
+        assert "| ENG-1 | Done | Todo |" in after and "last_synced: 2026-02-01" in after
+
+
+def test_a_change_in_the_note_is_never_pushed_blind(cli, fake, tmp_path, capsys):
+    """Connector mode: without the issue's live status there is no telling whether the tracker moved too."""
+    note = edited_engine(cli)
+    snap = write_json(tmp_path / "snap.json", {"me": "Me Myself", "issues": []})
+    capsys.readouterr()
+    cli("sync", "engine", "--snapshot", snap)
+    out = capsys.readouterr().out
+    assert "outbound transitions: none" in out and "ENG-1: changed in the note (Todo -> Done) but missing from the snapshot" in out
+
+    # A conflict stays a conflict however often it is synced, even after last_synced has moved past it.
+    canceled = write_json(tmp_path / "c.json", {"me": "Me Myself", "issues": [dict(ENG1, status="Canceled", updatedAt="2026-01-05T00:00:00Z")]})
+    cli("sync", "engine", "--pull", "--no-commit", "--snapshot", canceled)
+    cli("sync", "engine", "--snapshot", canceled)
+    out = capsys.readouterr().out
+    assert out.count("ENG-1: note 'Done', Linear 'Canceled'") == 2 and "| ENG-1 | Done | Todo |" in note.read_text()
+    cli("resolve", "engine", "ENG-1", "--keep", "tracker", "--snapshot", canceled)
+    assert "| ENG-1 | Canceled | Canceled |" in note.read_text()
+
+
+def test_one_recorded_outcome_vouches_for_one_write(cli, fake, tmp_path):
+    note = edited_engine(cli, lambda t: t.replace("| ENG-1 | Done | Todo |", "| ENG-1 | Todo | Todo |")
+                         .replace("## Comments to post\n", "## Comments to post\n- ENG-1: first\n- ENG-1: second\n"))
+    snap = write_json(tmp_path / "snap.json", {"me": "Me Myself", "issues": [ENG1]})
+    results = write_json(tmp_path / "r.json", [{"op": "comment", "key": "ENG-1", "text": "first", "ok": True}])
+    with pytest.raises(SystemExit, match="no outcome recorded"):
         cli("sync", "engine", "--apply", "--no-commit", "--snapshot", snap, "--results", results)
     after = note.read_text()
-    assert "| ENG-1 | Done | Todo |" in after and [l for l in after.splitlines() if l.startswith("last_synced")] == synced
+    assert "- ENG-1: first" not in after and "- ENG-1: second" in after and "last_synced: 2026-02-01" in after
+
+
+def test_a_snapshot_that_cant_be_trusted_is_refused(cli, fake, tmp_path):
+    edited_engine(cli)
+    for issue, why in ((dict(ENG1, status=None), "needs a `status`"), (dict(ENG1, id="0b6b-uuid"), "no usable key"),
+                       (dict(ENG1, comments=[{"body": "x"}]), "no `createdAt`")):
+        snap = write_json(tmp_path / "snap.json", {"me": "Me Myself", "issues": [issue]})
+        with pytest.raises(SystemExit, match=why):
+            cli("sync", "engine", "--snapshot", snap)
 
 
 def test_connector_pull_and_init_need_no_results(cli_no_default, tmp_path, capsys):
     cli = cli_no_default
     snap = write_json(tmp_path / "snap.json", {"me": "Me Myself", "issues": [
-        {"id": "ENG-1", "title": "First", "status": "Todo", "assignee": "Me Myself", "createdBy": "Pat"},
-        {"id": "ENG-3", "title": "Old", "status": "Done", "assignee": None, "createdBy": "Pat"}]})
+        ENG1, dict(ENG1, id="ENG-3", title="Old", status="Done", assignee=None)]})
     cli("init", "Engine", "--tracker", "linear", "--team", "ENG", "--snapshot", snap)
     text = (cli.notes / "engine.md").read_text()
     assert "| ENG-1 | Todo | Todo | First | Me Myself |" in text and "ENG-3" not in text
-    capsys.readouterr()
-    cli("snapshot", "engine")
-    req = json.loads(capsys.readouterr().out)
-    assert req["scope"] == {"linear_team": "ENG"} and req["tracker"] == "linear" and req["updated_after"]
     cli("sync", "engine", "--pull", "--no-commit", "--snapshot", snap)
     with pytest.raises(SystemExit, match="one project at a time"):
         cli("sync", "--snapshot", snap)

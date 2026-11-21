@@ -23,3 +23,9 @@ class Backend:
 
     def init_meta(self, args):
         return []
+
+    def create_target(self, meta):
+        return ""
+
+    def project_status(self, meta):
+        return "active"

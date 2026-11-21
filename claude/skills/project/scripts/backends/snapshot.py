@@ -2,44 +2,52 @@
 
 This process can't reach a connector; only the agent can. So the agent carries the data both ways:
 
-  1. `project snapshot NAME` prints what to fetch. The agent fetches it with the connector and
-     writes it to a snapshot file.
-  2. `project sync NAME --snapshot FILE` plans from that file and lists the tracker writes it wants.
+  1. `project snapshot NAME` prints what to fetch, with an example. The agent fetches it with the
+     connector and writes it to a snapshot file.
+  2. `project sync NAME --snapshot FILE` plans from that file and prints the tracker writes it wants.
   3. After the user's yes, the agent makes those writes with the connector and records each
      outcome in a results file.
   4. `project sync NAME --apply --snapshot FILE --results RESULTS` records them in the note.
 
 Reads come from the snapshot. Writes are never made here: `transition`, `comment` and `create`
 look up the outcome the agent recorded, and raise when one is missing or failed, so the usual
-apply rules hold (stop at the first failure, never advance last_synced after one).
+apply rules hold (stop at the first failure, never advance last_synced after one). Each recorded
+outcome vouches for one write, and the results file is deleted after a successful apply.
 
 Snapshot file (connector field names are accepted as they come: `id` for `key`, `createdBy` for
-`creator`; `author` may be a name or an object with a `name`):
-  {"me": "My Name",
+`creator`; `status`, `assignee`, `creator` and `author` may each be a name or an object with a `name`):
+  {"fetched_at": "2026-01-02T03:04:05-05:00",
+   "me": "My Name",
    "statuses": ["Backlog", "Todo", "In Progress", "Done"],
-   "issues": [{"key": "ENG-1", "title": "...", "status": "Todo", "assignee": "My Name" or null,
+   "issues": [{"key": "ENG-1", "title": "...", "status": "Todo", "statusType": "unstarted", "assignee": "My Name" or null,
                "creator": "...", "updatedAt": "2026-01-02T03:04:05Z", "url": "...",
                "comments": [{"createdAt": "...", "author": "...", "body": "..."}]}]}
 
-A sync snapshot holds only the issues updated since the note's last_synced, so it is `partial`:
-a table row with no issue in the snapshot is unchanged, not gone. The note's last_synced advances
-to the snapshot file's modified time, not to now, so nothing that changed in between is skipped.
+`statusType` is optional (Linear's: backlog, unstarted, started, completed, canceled). With it, the
+tracker decides which issues are closed; without it, the profile's done_statuses do, by name.
 
-Results file: a list of
-  {"op": "transition", "key": "ENG-1", "ok": true, "status": "Done"}
-  {"op": "comment", "key": "ENG-1", "ok": true}
+A sync snapshot holds only the issues updated since the note's last_synced (plus those the note
+has changes waiting for), so it is `partial`: a table row with no issue in the snapshot is
+unchanged, not gone. The note's last_synced advances to `fetched_at` (or, without one, to the
+file's modified time), not to now, so nothing that changed in between is skipped.
+
+Results file: the list `sync --snapshot` printed, with each outcome filled in:
+  {"op": "transition", "key": "ENG-1", "to": "Done", "ok": true, "status": "Done"}
+  {"op": "comment", "key": "ENG-1", "text": "...", "ok": true}
   {"op": "create", "summary": "...", "ok": true, "key": "ENG-9", "status": "Backlog"}
   {"op": ..., "ok": false, "error": "why"}
 """
 import importlib
 import json
+import re
 import sys
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 
 def _ts(s):
-    return datetime.fromisoformat(s.replace("Z", "+00:00"))
+    t = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    return t if t.tzinfo else t.astimezone()
 
 
 def _name(v):
@@ -59,22 +67,31 @@ class Backend:
         if not path.exists():
             sys.exit(f"snapshot file not found: {path}")
         data = json.loads(path.read_text())
-        self.as_of = datetime.fromtimestamp(path.stat().st_mtime).astimezone().isoformat(timespec="seconds")
-        self._me = data.get("me") or sys.exit("snapshot: `me` (your name in the tracker) is required")
+        bad = lambda why: sys.exit(f"snapshot {path}: {why}")  # noqa: E731
+        fetched = _ts(data["fetched_at"]) if data.get("fetched_at") else datetime.fromtimestamp(path.stat().st_mtime).astimezone()
+        self.as_of = fetched.astimezone().isoformat(timespec="seconds")
+        self._me = data.get("me") or bad("`me` (your name in the tracker) is required")
         self._statuses = {s.lower(): s for s in data.get("statuses") or []}
         self._issues, self._comments, self._urls = {}, {}, {}
+        closed = {s.lower() for s in profile["done_statuses"]}
         for raw in data.get("issues") or []:
-            key = raw.get("key") or raw.get("id")
+            key, status = raw.get("key") or raw.get("id"), _name(raw.get("status") or raw.get("state"))
             updated = raw.get("updatedAt") or raw.get("updated")
+            if not key or not re.fullmatch(r"[A-Z][A-Z0-9]*-\d+", str(key)):
+                bad(f"an issue has no usable key (got {key!r}); use the identifier, like ENG-1")
+            if not status or not updated:
+                bad(f"{key} needs a `status` and an `updatedAt`")
             self._issues[key] = {
-                "key": key, "summary": raw.get("title") or raw.get("summary") or "",
-                "status": _name(raw.get("status")) or "?",
+                "key": key, "summary": raw.get("title") or raw.get("summary") or "", "status": status,
                 "assignee": _name(raw.get("assignee")) or "Unassigned",
                 "reporter": _name(raw.get("creator") or raw.get("createdBy") or raw.get("reporter")) or "?",
-                "updated": _ts(updated) if updated else datetime.now(timezone.utc)}
+                "updated": _ts(updated),
+                "closed": raw["statusType"] in ("completed", "canceled", "duplicate") if raw.get("statusType") else status.lower() in closed}
             self._comments[key] = raw.get("comments") or []
+            if any(not c.get("createdAt") for c in self._comments[key]):
+                bad(f"a comment on {key} has no `createdAt`")
             self._urls[key] = raw.get("url") or ""
-        self._results = json.loads(Path(results).expanduser().read_text()) if results else []
+        self._results = list(json.loads(Path(results).expanduser().read_text())) if results else []
 
     # ----- reads: from the snapshot -----
 
@@ -88,9 +105,8 @@ class Backend:
         return dict(self._issues)
 
     def open_owned(self, meta):
-        closed = {s.lower() for s in self.profile["done_statuses"]}
-        return sorted((i for i in self._issues.values() if i["status"].lower() not in closed),
-                      key=lambda i: int(i["key"].split("-")[1]))
+        return sorted((i for i in self._issues.values() if not i["closed"]),
+                      key=lambda i: (i["key"].split("-")[0], int(i["key"].split("-")[1])))
 
     def get(self, key):
         if key not in self._issues:
@@ -108,7 +124,7 @@ class Backend:
 
     def comments_since(self, key, since, me):
         out = []
-        for c in sorted(self._comments.get(key, []), key=lambda c: c.get("createdAt") or ""):
+        for c in sorted(self._comments.get(key, []), key=lambda c: c["createdAt"]):
             created = _ts(c["createdAt"])
             who = _name(c.get("author") or c.get("user")) or "an integration"
             if who == me or created <= since:
@@ -122,21 +138,24 @@ class Backend:
     # ----- writes: replay what the agent did with the connector -----
 
     def _result(self, op, **match):
-        for r in self._results:
+        """The recorded outcome of one write. Each outcome is used once, so one can't vouch for two writes."""
+        what = f"{op} {' '.join(str(v) for v in match.values())!r}"
+        for n, r in enumerate(self._results):
             if r.get("op") == op and all(r.get(k) == v for k, v in match.items()):
                 if not r.get("ok"):
-                    raise RuntimeError(f"{op} {match}: the connector write failed: {r.get('error', 'no reason recorded')}")
-                return r
-        raise RuntimeError(f"{op} {match}: no outcome recorded. Make this write with the connector, "
+                    raise RuntimeError(f"{what}: the connector write failed: {r.get('error', 'no reason recorded')}")
+                return self._results.pop(n)
+        raise RuntimeError(f"{what}: no outcome recorded. Make this write with the connector, "
                            "add it to the results file, and pass --results")
 
     def transition(self, key, to):
         got = self._result(op="transition", key=key).get("status")
-        if got and got.lower() != to.lower():
-            raise RuntimeError(f"{key}: status is {got!r} after the connector write, expected {to!r}")
+        if not got or got.lower() != to.lower():
+            raise RuntimeError(f"{key}: the recorded outcome says status {got!r}, expected {to!r}; "
+                               "record the status the tracker returned")
 
     def comment(self, key, text):
-        self._result(op="comment", key=key)
+        self._result(op="comment", key=key, text=text)
 
     def create(self, meta, summary):
         r = self._result(op="create", summary=summary)

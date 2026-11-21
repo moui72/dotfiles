@@ -44,16 +44,22 @@ class Backend:
     syncs = True
 
     def __init__(self, profile):
-        cfg = profile.get("jira") or {}
-        client_dir = Path(cfg.get("client_dir") or "").expanduser()
-        if not (client_dir / "_client.py").exists():
-            sys.exit(f"jira backend: profile jira.client_dir must hold _client.py (got {str(client_dir)!r})")
-        os.chdir(client_dir)
-        sys.path.insert(0, str(client_dir))
-        from _client import get_clients, make_adf
-        self.jira, _ = get_clients()
-        self._make_adf = make_adf
-        self._me = None
+        self._cfg = profile.get("jira") or {}
+        self._client = self._make_adf = self._me = None
+
+    @property
+    def jira(self):
+        """The Jira client, loaded on first use so that local-only commands need no client at all."""
+        if self._client is None:
+            client_dir = Path(self._cfg.get("client_dir") or "").expanduser()
+            if not (client_dir / "_client.py").exists():
+                sys.exit(f"jira backend: profile jira.client_dir must hold _client.py (got {str(client_dir)!r})")
+            os.chdir(client_dir)
+            sys.path.insert(0, str(client_dir))
+            from _client import get_clients, make_adf
+            self._client, _ = get_clients()
+            self._make_adf = make_adf
+        return self._client
 
     def _search(self, jql):
         issues, token = [], None
@@ -79,7 +85,8 @@ class Backend:
         return self._myself()["displayName"]
 
     def owned(self, meta):
-        return {i["key"]: i for i in self._search(jql=f"({meta['owns']}) OR key = {meta['jira_epic']}")}
+        epic = f" OR key = {meta['jira_epic']}" if meta.get("jira_epic") else ""
+        return {i["key"]: i for i in self._search(jql=f"({meta['owns']}){epic} ORDER BY key")}
 
     def open_owned(self, meta):
         return self._search(jql=f"({meta['owns']}) AND statusCategory != Done ORDER BY key")
@@ -111,8 +118,8 @@ class Backend:
             raise RuntimeError(f"{key}: transitioned but status is {got!r}, expected {to!r}")
 
     def comment(self, key, text):
-        self.jira.post(path=self.jira.resource_url("issue", api_version=3) + f"/{key}/comment",
-                       data={"body": self._make_adf(text)})
+        jira = self.jira
+        jira.post(path=jira.resource_url("issue", api_version=3) + f"/{key}/comment", data={"body": self._make_adf(text)})
 
     def comments_since(self, key, since, me):
         out = []
@@ -137,12 +144,14 @@ class Backend:
         return f"{meta.get('jira_project', '')} Story under {meta.get('jira_epic', '')}"
 
     def project_status(self, meta):
-        return self.get(key=meta["jira_epic"])["status"]
+        return self.get(key=meta["jira_epic"])["status"] if meta.get("jira_epic") else "active"
 
     def url(self, key):
         return f"{self.jira.url}/browse/{key}"
 
     def init_meta(self, args):
+        if not args.epic and not args.owns:
+            return []  # a local-only note
         if not args.epic or not args.owns:
-            sys.exit("init with the jira tracker needs --epic KEY-1 and --owns JQL")
+            sys.exit("init: a Jira note needs both --epic KEY-1 and --owns JQL")
         return [f"jira_epic: {args.epic}", f"jira_project: {args.epic.split('-')[0]}", f"owns: {args.owns}"]

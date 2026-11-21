@@ -16,12 +16,11 @@ checkpoint it was blocked for keep it from looping. A no-op in the unattended up
 import json
 import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from project_context import KEY_RE, matches, projects  # noqa: E402
+from project_context import current_branch, keys_in, matches, projects  # noqa: E402
 
 STATE = Path.home() / ".claude" / "state" / "project_stop"
 # A command in command position: start of a line or after ; & | ( && ||, optionally behind VAR=... prefixes.
@@ -45,7 +44,7 @@ def human_text(content):
 
 
 def scan(transcript_path):
-    """-> (human prompt text, [(tool_use_id, command)] checkpoints, index of last sync, indexed events)."""
+    """-> (the human's prompts as one string, [(tool_use_id, command)] for every Bash call, in order)."""
     prompts, events = [], []
     with open(transcript_path) as fh:
         for line in fh:
@@ -86,11 +85,10 @@ def main():
     if not last_cp or last_cp[0] < last_sync:
         return
     projs = [p for p in projects() if p["linked"]]  # local-only notes have nothing to sync
-    branch = subprocess.run(["git", "-C", data.get("cwd") or ".", "branch", "--show-current"],
-                            capture_output=True, text=True, timeout=5).stdout.strip()
+    branch = current_branch(cwd=data.get("cwd"))
     # The commits/PRs and branch are the strong signal; fall back to the prompts only when they name nothing.
     # Commands can carry arbitrary text (heredocs, file contents), so only their story keys count, not titles/aliases.
-    cmd_keys = " ".join(KEY_RE.findall(" ".join(cp_cmds)))
+    cmd_keys = " ".join(sorted(keys_in(" ".join(cp_cmds))))
     hits = matches(text=" ".join([branch, cmd_keys]), projs=projs) or matches(text=prompts, projs=projs)
     if not hits:
         return
@@ -106,7 +104,7 @@ def main():
     print(json.dumps({"decision": "block", "reason": (
         f"Project upkeep check: this session hit a checkpoint (`{last_cp[2][:120]}`) for {names}, "
         "and no `project.py sync` has run since. If the work belongs to that project: update the note "
-        "(Current state, next:, a Log line, story status cells) with the `project` skill, run the dry-run "
+        "(Current state by hand; next:, a Log line and issue statuses with `project update`) with the `project` skill, run the dry-run "
         "`sync NAME`, pull inbound with `--pull`, and show any tracker writes as a plan for the human's yes. "
         "If it doesn't (a passing mention), say so in one line and stop.")}))
 

@@ -6,7 +6,13 @@
   "tracker": "none",
   "github_org": "",
   "done_statuses": [
-    "Done"
+    "Done",
+    "Canceled",
+    "Cancelled",
+    "Duplicate",
+    "Closed",
+    "Resolved",
+    "Won't Do"
   ],
   "in_flight_statuses": [
     "In Progress",
@@ -15,7 +21,7 @@
   "instructions": "",
   "kick": "",
   "jira": {
-    "client_dir": "~/.claude/skills/atlassian/scripts"
+    "client_dir": ""
   },
   "linear": {
     "api_key_file": "~/.config/project-skill/linear-api-key"
