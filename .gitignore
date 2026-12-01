@@ -17,10 +17,6 @@ settings.local.json
 # --- Skill runtime artifacts ---
 .setup-complete
 **/.setup-complete
-**/scripts/.bat-skip
-# assisted-review: personal bot allowlist + saved review state
-**/user-bots.txt
-review-*.json
 
 # --- OS / editor cruft ---
 .DS_Store

@@ -194,12 +194,11 @@ check() {
     c_yellow "  ✗ $cmd — $why"
   fi
 }
-check gh                "GitHub CLI; required by the assisted-review skill"
-check jq                "JSON wrangling; used by assisted-review scripts"
-check bat               "syntax-highlighted diff rendering in assisted-review"
+check gh                "GitHub CLI; required by the pr-review skill"
+check jq                "JSON wrangling in shell commands"
 check node              "statusLine (ccstatusline) runs via npx"
 check npx               "statusLine (ccstatusline) runs via npx"
-check python3           "assisted-review helper scripts"
+check python3           "pr-review and project scripts"
 check terminal-notifier "optional — macOS notification hooks (no-op without it)"
 echo
 c_green "Done."

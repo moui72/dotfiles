@@ -2,11 +2,6 @@
   "permissions": {
     "allow": [
       "Bash(./node_modules/.bin/eslint:*)",
-      "Bash(~/.claude/skills/assisted-review/scripts/start.sh:*)",
-      "Bash(~/.claude/skills/assisted-review/scripts/act.sh:*)",
-      "Bash(~/.claude/skills/assisted-review/scripts/submit-review.sh:*)",
-      "Bash(~/.claude/skills/assisted-review/scripts/bat-check.sh:*)",
-      "Bash(~/.claude/skills/assisted-review/scripts/stale-check.sh:*)",
       "Bash(gh api:*)",
       "Bash(gh pr view:*)",
       "Bash(gh pr diff:*)",

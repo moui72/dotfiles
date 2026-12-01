@@ -21,7 +21,7 @@ dotfiles/
     ├── settings.json          # generic, machine-agnostic Claude Code user settings
     ├── install.sh             # symlinks settings.json + skills into ~/.claude
     └── skills/
-        ├── assisted-review/   # interactive hunk-by-hunk PR review (you are the reviewer)
+        ├── pr-review/         # multi-lens PR review by subagents: drafts a review, or fixes your own PR
         └── project/           # one status note per project, kept in step with Linear or Jira
 ```
 
@@ -200,11 +200,10 @@ being replaced; correct symlinks are left untouched.
 
 | Tool | Needed for |
 | --- | --- |
-| `gh` (GitHub CLI, authenticated) | assisted-review skill |
-| `jq` | assisted-review scripts |
-| `bat` | diff rendering in assisted-review |
+| `gh` (GitHub CLI, authenticated) | pr-review skill |
+| `jq` | JSON in shell commands |
 | `node` + `npx` | status line (`ccstatusline`) |
-| `python3` | assisted-review helper scripts |
+| `python3` | pr-review and project scripts |
 | `terminal-notifier` | **optional** — macOS notification hooks; no-op without it |
 
 ## Machine- and account-specific things NOT in this repo (by design)
