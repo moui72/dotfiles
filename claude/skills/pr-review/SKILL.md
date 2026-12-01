@@ -20,13 +20,13 @@ The mechanical steps are in one script. Use it for them instead of writing
 `gh` or `git` calls by hand:
 
 ```bash
-pr() { python3 "$HOME/.claude/skills/pr-review/scripts/pr_review.py" "$@"; }
+prr() { python3 "$HOME/.claude/skills/pr-review/scripts/pr_review.py" "$@"; }
 ```
 
 Shell state does not carry from one Bash call to the next, so define the
 function at the top of every call that uses it. (A variable holding the
 command does not work: zsh does not split it into words.) The examples
-below write `pr <subcommand>`.
+below write `prr <subcommand>`.
 
 Every subcommand prints one JSON document. `{"error": ...}` means it did
 nothing; read the message and act on it.
@@ -42,7 +42,7 @@ These are the defaults. Do them without asking first:
 ## 1. Set up
 
 ```bash
-pr setup [PR number or URL]
+prr setup [PR number or URL]
 ```
 
 This resolves the PR, saves `pr.diff`, `pr-body.md`, and
@@ -52,21 +52,31 @@ working tree alone. Keep the `work` path: every later command takes it.
 `--help` on any subcommand lists its options.
 
 - `"stop"` is set (merged or closed PR): tell the user and stop.
-- `"pending_reviews"` is not empty: the user already has a draft review on
-  this PR, possibly written by hand, and GitHub allows only one. Ask now
+- `"pending_reviews"` has an entry with `"ours": false`: the user already
+  has a draft review on this PR, possibly written by hand, and GitHub allows
+  only one. (An entry with `"ours": true` is the draft this skill created
+  on an earlier run; `draft` replaces it without asking.) Ask now
   whether to replace it, and carry on with the review while you wait. If
   there is no yes by the time the review is ready (or the user asked you to
-  publish without them and is gone), post nothing: give the summary from
-  section 4a in the terminal, with the findings file path, and stop.
+  publish without them and is gone), post nothing: run `prr cleanup`, give
+  the summary from section 4a in the terminal, with the findings file path,
+  and stop.
 - `"checkout_error"` is set: in review mode, review from the diff alone and
   say so at the end. In fix mode, tell the user what the error says (usually
   uncommitted changes on the PR branch) and stop.
 - `"reviewed_this_head"` is true: the user already submitted a review of
   this exact commit (`own_reviews` lists it). This run is a second pass.
   Its findings are only what that review did not raise, the summary says
-  so, and the user is told at the end. If that earlier review was not an
-  approval, `draft` keeps the verdict at `COMMENT`, because approving now
-  would bury what it raised.
+  so, and the user is told at the end.
+- `"open_review"` is set: an earlier review by the user still stands
+  unapproved. Either they asked for changes and have not approved since, or
+  they reviewed this same commit without approving. `draft` then keeps the
+  verdict at `COMMENT`, because approving would bury what that review
+  raised. When the PR has commits newer than that review, also go through
+  its points (the user's entries in `existing-comments.json`) in section 3:
+  check each against the code at the head, and raise the ones still unfixed
+  again as findings, saying they were raised before. "Nobody already raised
+  it" does not apply to those.
 - `"archived_findings"` is set: an earlier run left a `findings.json` in the
   work directory, and setup moved it to that path. Never draft from it. Its
   findings were posted, or dropped, by that run.
@@ -128,8 +138,7 @@ you judge that PR.
 
 While you wait, say nothing. Tell the user once, at dispatch, how many
 reviewers are out, and next when a draft is ready. Do not post a count as
-each reviewer reports. If the harness asks for a status line, give one
-short one without numbers you have not counted.
+each reviewer reports.
 
 ## 3. Decide what survives
 
@@ -146,15 +155,16 @@ fact. Keep a finding only if all of these hold:
 - Nobody already raised it on the PR.
 
 Merge duplicates from different lenses into one finding. Set the severity
-yourself; reviewers overrate their own lens.
+yourself; reviewers overrate their own lens. A reviewer may add a one-line
+note above its JSON about a problem outside its lens: treat it as a
+finding and check it the same way.
 
 **Try to reproduce what you can.** Reviewers only read. For a kept
 Correctness finding, and any other finding that claims the code misbehaves
 when run, spend a few minutes in the checkout when that is cheap: a
 throwaway test, the one existing test file that covers the area, a short
-script. Do not install dependencies, start servers, or edit anything you
-will leave behind (in review mode the checkout is thrown away, so scratch
-files there are fine). Then say in the comment which it is: reproduced
+script. In review mode do not install dependencies or start servers for
+this; scratch files are fine, since the checkout is thrown away. Then say in the comment which it is: reproduced
 (and how, in a few words), or reasoned from the code and not run. A
 finding you tried to reproduce and could not is dropped, or kept as a
 question if the reasoning still holds.
@@ -180,11 +190,10 @@ Write the surviving findings to `<work>/findings.json`:
 ]
 ```
 
-- Write the file fresh with this run's findings. If the Write tool refuses
-  because a `findings.json` is already there, that file is from an earlier
-  run: do not draft from it. Run `setup` again (it moves the old file
-  aside) or write to another name and pass that to `--findings`. `draft`
-  refuses a findings file older than this run's setup.
+- After a `setup` in this conversation the file does not exist (setup moves
+  an older one aside), so write it fresh. If the Write tool refuses because
+  the file is there, Read it: it is this run's draft, and you keep it only
+  when the user asked to change that draft.
 - `body` is your own wording of the reviewer's `problem`, as the user would
   write it to a colleague: short,
   specific, no mention of lenses, agents, or AI. Do not write the `minor: `
@@ -199,20 +208,22 @@ Write the surviving findings to `<work>/findings.json`:
 Then create the review:
 
 ```bash
-pr draft <work> --findings <work>/findings.json --summary "<one or two sentences on the PR as a whole>"
+prr draft <work> --findings <work>/findings.json --summary "<one or two sentences on the PR as a whole>"
 ```
 
 The script checks every anchor against the diff, moves findings GitHub
 would refuse inline into the review body (`moved_to_body`), and sets the
-verdict: `COMMENT` when a finding is important, or when the user's earlier
-review of this same commit was not an approval; `APPROVE` otherwise
-(`verdict_reason` says which). It never requests changes. Check
-`inline_comments` plus `moved_to_body` against the number of findings you
-wrote: a different count means it read a different file. Without `--publish` the
+verdict: `COMMENT` when a finding is important, or when setup reported an
+`open_review`; `APPROVE` otherwise
+(`verdict_reason` says which). It never requests changes. Without `--publish` the
 review is pending: only the user can see it. Add `--replace-pending` only
-after the user agreed to replace their own draft.
+after the user agreed to replace their own draft. `draft` asks for that flag
+too when the draft it created earlier has gained or lost comments, which
+means the user edited it under "Files changed": ask them first. Every
+review it replaces is copied to `replaced-review-<id>.json` in the work
+directory.
 
-Run `pr cleanup <work>`, then **stop and tell the user**:
+Run `prr cleanup <work>`, then **stop and tell the user**:
 
 - the PR link, and that a draft review is waiting under "Files changed"
 - the verdict (Approve or Comment) and why: `submit` uses it, and it is the
@@ -224,15 +235,18 @@ The user submits it in GitHub, or tells you to:
 
 | The user says | Run |
 |---|---|
-| Submit it | `pr submit <work>` |
-| Change something | Edit `findings.json`, then `pr draft` again (it replaces its own draft) |
-| Drop it | `pr discard <work>` |
+| Submit it | `prr submit <work>` |
+| Change something | Edit `findings.json`, then `prr draft` again (it replaces its own draft) |
+| Drop it | `prr discard <work>` |
 
-If `submit` answers `"new_commits_since_draft": true`, the author pushed after
-the draft was made and the review covers the older commit: tell the user.
+`submit` refuses when the author has pushed since the draft was made, because
+the review, and an approval above all, would cover code nobody reviewed.
+Tell the user and offer both ways on: run `setup` and the review again for
+the new commits, or `prr submit <work> --allow-stale` to submit it as it is
+for the older commit (with `--event COMMENT` if it should not approve).
 
 **Publishing without the user.** Only when they said so in this request:
-`pr draft ... --publish`, then cleanup and the same summary.
+`prr draft ... --publish`, then cleanup and the same summary.
 
 ## 4b. `"mode": "fix"`: fix, push, repeat
 
@@ -240,7 +254,11 @@ Post no review and no comments. The fixes are the review. Work in the
 `checkout` that `setup` reported.
 
 Before the first fix, run the repo's tests and linters so you know what
-already fails. Then, each round:
+already fails. When `checkout_kind` is `worktree` or `clone` the checkout is
+new and has no installed dependencies: install them the way the repo's
+README or CLAUDE.md says, first. If the tests cannot be made to run, push
+nothing: give the user the findings and say why. A test run where
+everything fails before and after is not a passing gate. Then, each round:
 
 1. Sort the surviving findings. **Fix** the ones with one clear right
    answer, including minors and nits. **Hold** any that would change
@@ -253,22 +271,30 @@ already fails. Then, each round:
    fails that passed before: fix the change or back it out.
 3. Commit the round as one commit, following the user's commit and signing
    instructions, and `git push` (never force).
-4. `pr round <work>` saves the diff of your fix commits and counts the
+4. `prr round <work>` saves the diff of your fix commits and counts the
    round. If it says `"stop": true`, stop and tell the user what keeps
-   coming back.
-5. Review that diff. Read the `round-N.diff` file it names, then dispatch
+   coming back, and that the last round's commits were pushed but not
+   reviewed.
+5. Review that diff with fresh general-purpose agents, never forks: a fork
+   inherits your belief that the fixes you just wrote are right. Dispatch
    Correctness plus each lens that reported a finding you fixed this round:
 
    ```
-   You are the <LENS> reviewer for the fix commits in <round diff path>. Follow reviewer.md. The checkout is at <checkout>.
+   You are the <LENS> reviewer for the fix commits of a pull request. Read
+   <skill dir>/reviewer.md first and follow it. Diff of the fix commits:
+   <round diff path>. Checkout at the PR head: <checkout>. Already decided,
+   leave these out: <the rejected and held findings, one line each>.
    ```
 
-   Forks already know from your context what was rejected or held, which is
-   wanted here. Fresh agents do not: add those findings to their prompt.
    Then back to section 3.
 
-The PR is clean when a round's review leaves nothing to fix. Run
-`pr cleanup <work>` and stop.
+The PR is clean when a round's review leaves nothing to fix.
+
+**Every way out of fix mode ends with `prr cleanup <work>`**: the clean
+ending, `"stop": true`, tests that cannot run, a failure you could not
+fix. Otherwise the PR branch stays checked out in a hidden worktree and the
+user cannot switch to it. `cleanup` refuses when the checkout holds
+uncommitted or unpushed work; then leave it and give the user its path.
 
 Final message: the commits pushed and what each fixed, the held findings
 with the question each one needs answered, what you rejected and why, and
@@ -280,13 +306,4 @@ problems that predate the PR.
 |---|---|
 | Listing the findings and asking whether to draft a review | Draft the pending review; it is private until submitted. (Asking about an existing draft of the user's is different, and required) |
 | Reviewing the PR yourself because it looks small | Dispatch the lens reviewers; your job is to judge their reports |
-| Forming opinions on the PR's diff before the first fork | Read it silently, fork, judge afterwards |
-| Passing a reviewer's finding on unchecked | Read the code and confirm it first |
 | Asking whether to fix findings on the user's own PR | Fix, push, and review again; only held findings wait for the user |
-| Writing `gh api` review payloads by hand | `pr draft`; it validates anchors and sets the verdict |
-| `--publish` when the user has not asked to publish without them | Leave it off |
-| Drafting from a `findings.json` that was already in the work directory | Write this run's findings; the old file belongs to an earlier run |
-| Repeating an earlier review's comments on a second pass over the same commit | Only what that review did not raise |
-| Sending 30 forks at once for three PRs | 20 at most; the rest as reviewers report back |
-| A progress count after every reviewer report | One line at dispatch, the next when a draft is ready |
-| Commenting on code the PR did not touch | Tell the user in the final message |
